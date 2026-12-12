@@ -64,6 +64,7 @@ jobs:
           common="-O3 -funsafe-math-optimizations -fno-math-errno -ffunction-sections -fdata-sections"
           for tc in gcc llvm; do
             tune=${{ matrix.tune }}
+            extra_cflags=""
             if [ "$tc" = gcc ]; then
               export PATH=/opt/${{ matrix.gcc }}/bin:$base_path
               export CC=gcc CXX=g++
@@ -75,10 +76,17 @@ jobs:
                 tune=cortex-a76
               fi
               F="$common -falign-loops=32"
+              extra_cflags=" -mllvm --polly=true -mllvm --polly-run-inliner=true -mllvm --polly-invariant-load-hoisting=true -mllvm --polly-run-dce=true"
+              extra_cflags="$extra_cflags -mllvm --polly-vectorizer=stripmine -mllvm --polly-register-tiling -mllvm --polly-opt-outer-coincidence=yes"
+              extra_cflags="$extra_cflags -mllvm --enable-loop-flatten=true -mllvm --enable-dfa-jump-thread=true -mllvm --enable-jump-table-to-switch=true"
+              extra_cflags="$extra_cflags -mllvm --enable-partial-inlining=true -mllvm --disable-mr-partial-inlining=true -mllvm --enable-unroll-and-jam"
+              extra_cflags="$extra_cflags -mllvm --enable-knowledge-retention=true"
+              extra_cflags="$extra_cflags -mllvm --regalloc-enable-advisor=release -mllvm --enable-local-reassign=true"
+              extra_cflags="$extra_cflags -mllvm --hot-cold-split=true"
             fi
             F="$F -march=${{ matrix.march }} -mtune=$tune"
             PF="$PWD/$tc/SVT-AV1-HDR-static"
-            cmake -B build-$tc -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DCMAKE_OUTPUT_DIRECTORY="$PWD/build-$tc/bin" -DSVT_AV1_LTO=off -DSVT_AV1_PGO=on -DBUILD_SHARED_LIBS=off -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F"
+            cmake -B build-$tc -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DCMAKE_OUTPUT_DIRECTORY="$PWD/build-$tc/bin" -DSVT_AV1_LTO=off -DSVT_AV1_PGO=on -DBUILD_SHARED_LIBS=off -DCMAKE_C_FLAGS="$F$extra_cflags" -DCMAKE_CXX_FLAGS="$F"
             make -C build-$tc -j3 RunPGO
             make install -C build-$tc
             PF2=$(printf '%s' "$PF" | sed 's/[\/&]/\\&/g')
