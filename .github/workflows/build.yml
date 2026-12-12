@@ -7,11 +7,19 @@ on:
 
 jobs:
   build:
-    name: build-${{ matrix.arch }}
+    name: build-${{ matrix.arch }}${{ matrix.suffix }}
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86, a64]
+        lto: ["off", "on"]
         include:
+          - lto: "off"
+            flavor: PGO
+            suffix: ""
+          - lto: "on"
+            flavor: PGO + FatLTO
+            suffix: -lto
           - arch: x86
             runner: ubuntu-latest
             artifact: x86
@@ -62,6 +70,10 @@ jobs:
         run: |
           base_path=$PATH
           common="-O3 -funsafe-math-optimizations -fno-math-errno -ffunction-sections -fdata-sections"
+          set --
+          if [ "${{ matrix.lto }}" = on ]; then
+            set -- -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DCMAKE_USER_MAKE_RULES_OVERRIDE="$PWD/Build/fix_lto.cmake"
+          fi
           for tc in gcc llvm; do
             tune=${{ matrix.tune }}
             extra_cflags=""
@@ -88,7 +100,7 @@ jobs:
             fi
             F="$F -march=${{ matrix.march }} -mtune=$tune"
             PF="$PWD/$tc/SVT-AV1-HDR-static"
-            cmake -B build-$tc -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DCMAKE_OUTPUT_DIRECTORY="$PWD/build-$tc/bin" -DSVT_AV1_LTO=off -DSVT_AV1_PGO=on -DBUILD_SHARED_LIBS=off -DCMAKE_C_FLAGS="$F$extra_cflags" -DCMAKE_CXX_FLAGS="$F"
+            cmake -B build-$tc -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DCMAKE_OUTPUT_DIRECTORY="$PWD/build-$tc/bin" -DSVT_AV1_LTO=${{ matrix.lto }} -DSVT_AV1_PGO=on -DBUILD_SHARED_LIBS=off -DCMAKE_C_FLAGS="$F$extra_cflags" -DCMAKE_CXX_FLAGS="$F" "$@"
             make -C build-$tc -j3 RunPGO
             make install -C build-$tc
             PF2=$(printf '%s' "$PF" | sed 's/[\/&]/\\&/g')
@@ -97,7 +109,7 @@ jobs:
       - name: benchmark
         shell: bash
         run: |
-          echo "### ${{ matrix.arch }} PGO - FoodMarket2, preset 2" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ${{ matrix.arch }} ${{ matrix.flavor }} - FoodMarket2, preset 2" >> "$GITHUB_STEP_SUMMARY"
           echo "| Compiler | Frames | FPS | Encoding (ms) | Execution (ms) |" >> "$GITHUB_STEP_SUMMARY"
           echo "| --- | ---: | ---: | ---: | ---: |" >> "$GITHUB_STEP_SUMMARY"
           for tc in gcc llvm; do
@@ -116,22 +128,22 @@ jobs:
           done
       - name: pack
         run: |
-          tar --bz -cf SVT-AV1-HDR-static-${{ matrix.arch }}.tb2 -C gcc SVT-AV1-HDR-static
-          tar --bz -cf SVT-AV1-HDR-static-${{ matrix.arch }}-llvm.tb2 -C llvm SVT-AV1-HDR-static
+          tar --bz -cf SVT-AV1-HDR-static-${{ matrix.arch }}${{ matrix.suffix }}.tb2 -C gcc SVT-AV1-HDR-static
+          tar --bz -cf SVT-AV1-HDR-static-${{ matrix.arch }}-llvm${{ matrix.suffix }}.tb2 -C llvm SVT-AV1-HDR-static
       - name: upload
         uses: actions/upload-artifact@v4
         with:
-          name: files-${{ matrix.artifact }}
+          name: files-${{ matrix.artifact }}${{ matrix.suffix }}
           path: "gcc/SVT-AV1-HDR-static/*"
       - name: upload llvm
         uses: actions/upload-artifact@v4
         with:
-          name: files-${{ matrix.artifact }}-llvm
+          name: files-${{ matrix.artifact }}-llvm${{ matrix.suffix }}
           path: "llvm/SVT-AV1-HDR-static/*"
       - name: upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: packages-${{ matrix.arch }}
+          name: packages-${{ matrix.arch }}${{ matrix.suffix }}
           path: "*.tb2"
           retention-days: 1
 
