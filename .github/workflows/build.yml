@@ -6,8 +6,31 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-x86:
-    runs-on: ubuntu-latest
+  build:
+    name: build-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            runner: ubuntu-latest
+            artifact: x86
+            tcpu: X86
+            gcc: x86_64-linux-gnu
+            llvm: LLVM-23.1.7-Linux-x64-SBr-HWt-RT6.tb2
+            march: broadwell
+            tune: broadwell
+            gcc_flags: -Wa,-O2 -falign-loops=32:16:16:11
+          - arch: a64
+            runner: ubuntu-24.04-arm
+            artifact: arm
+            tcpu: ARM
+            gcc: aarch64-linux-gnu
+            llvm: LLVM-23.1.7-Linux-a64-81r-82t-RT2.tb2
+            march: armv8.2-a+dotprod
+            tune: cortex-a76.cortex-a55
+            gcc_flags: -falign-loops=32:14:16:12
+    runs-on: ${{ matrix.runner }}
     container:
       image: ghcr.io/eebssk1/debian-trixie:latest
     steps:
@@ -17,9 +40,14 @@ jobs:
       - name: updateNinstall
         run: |
           apt-get -y update && apt-get -y upgrade --autoremove --purge
-          apt-get -y install ffmpeg curl
+          apt-get -y install ffmpeg curl g++ yasm nasm
       - name: load toolchain
-        run: curl -sL "https://github.com/eebssk1/aio_tc_build/releases/latest/download/x86_64-linux-gnu-native.tb2" | tar -C /opt --bz -x
+        shell: bash
+        run: |
+          url=https://github.com/eebssk1/aio_tc_build/releases
+          curl -fsSL "$url/latest/download/${{ matrix.gcc }}-native.tb2" | tar -C /opt --bz -x
+          mkdir /opt/llvm
+          curl -fsSL "$url/download/20261210_llvm/${{ matrix.llvm }}" | tar -C /opt/llvm --strip-components=1 --bz -x
       - name: get and convert video
         shell: bash
         run: |
@@ -32,93 +60,81 @@ jobs:
           mv PGO.y4m PGO/
       - name: build
         run: |
-          apt install -y yasm nasm
-          export PATH=/opt/x86_64-linux-gnu/bin:$PATH
-          export PF="$PWD/out"
-          export F="-O3 -Wa,-O2 -D__1ENABLE_AGGRESSIVE_GRAPHITE9__ -funsafe-math-optimizations -fno-math-errno -march=broadwell -mtune=broadwell -flimit-function-alignment -falign-loops=32:16:16:11 -ffunction-sections -fdata-sections"
-          cmake -B build -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DSVT_AV1_LTO=on -DSVT_AV1_PGO=off -DBUILD_SHARED_LIBS=off -DCMAKE_POLICY_DEFAULT_CMP0069=NEW -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F" -DCMAKE_USER_MAKE_RULES_OVERRIDE="$PWD/Build/fix_lto.cmake"
-          make -C build -j3
-          make install -C build
-          mv $PF/lib/libSvtAv1Enc.a $PF/lib/libSvtAv1Enc-lto.a
-          rm -rf build
-          cmake -B build -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DSVT_AV1_LTO=off -DSVT_AV1_PGO=on -DBUILD_SHARED_LIBS=off -DCMAKE_POLICY_DEFAULT_CMP0069=NEW -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F" -DCMAKE_USER_MAKE_RULES_OVERRIDE="$PWD/Build/fix_lto.cmake"
-          make -C build -j3 RunPGO
-          make install -C build
-          PF2=$(printf '%s' "$PF" | sed 's/[\/&]/\\&/g')
-          sed -i "s/${PF2}/\${pcfiledir}\/\.\.\/\.\./g" $PF/lib/pkgconfig/SvtAv1Enc.pc
+          base_path=$PATH
+          common="-O3 -funsafe-math-optimizations -fno-math-errno -ffunction-sections -fdata-sections"
+          for tc in gcc llvm; do
+            tune=${{ matrix.tune }}
+            if [ "$tc" = gcc ]; then
+              export PATH=/opt/${{ matrix.gcc }}/bin:$base_path
+              export CC=gcc CXX=g++
+              F="$common -D__1ENABLE_AGGRESSIVE_GRAPHITE9__ -flimit-function-alignment ${{ matrix.gcc_flags }}"
+            else
+              export PATH=/opt/llvm/bin:$base_path
+              export CC=clang CXX=clang++
+              if [ "${{ matrix.tcpu }}" = ARM ] && ! clang -mtune="$tune" -fsyntax-only -x c /dev/null; then
+                tune=cortex-a76
+              fi
+              F="$common -falign-loops=32"
+            fi
+            F="$F -march=${{ matrix.march }} -mtune=$tune"
+            PF="$PWD/$tc/SVT-AV1-HDR-static"
+            cmake -B build-$tc -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DCMAKE_OUTPUT_DIRECTORY="$PWD/build-$tc/bin" -DSVT_AV1_LTO=off -DSVT_AV1_PGO=on -DBUILD_SHARED_LIBS=off -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F"
+            make -C build-$tc -j3 RunPGO
+            make install -C build-$tc
+            PF2=$(printf '%s' "$PF" | sed 's/[\/&]/\\&/g')
+            sed -i "s/${PF2}/\${pcfiledir}\/\.\.\/\.\./g" "$PF/lib/pkgconfig/SvtAv1Enc.pc"
+          done
+      - name: benchmark
+        shell: bash
+        run: |
+          echo "### ${{ matrix.arch }} PGO - FoodMarket2, preset 2" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Compiler | Frames | FPS | Encoding (ms) | Execution (ms) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | ---: | ---: | ---: | ---: |" >> "$GITHUB_STEP_SUMMARY"
+          for tc in gcc llvm; do
+            dir="$PWD/build-$tc/benchmark"
+            mkdir -p "$dir"
+            cmake -DTCPU=${{ matrix.tcpu }} -P Build/pgohelper.cmake "$dir" "$PWD/PGO" "$PWD/$tc/SVT-AV1-HDR-static/bin/SvtAv1EncApp" 2>&1 | tee "$dir/encode.log"
+            awk -v tc="$tc" '
+              /^Total Frames[[:space:]]+Frame Rate/ { getline; frames = $1 }
+              /^Average Speed:/ { fps = $3 }
+              /^Total Encoding Time:/ { enc = $4 }
+              /^Total Execution Time:/ { total = $4 }
+              END {
+                if (!frames || !fps || !enc || !total) exit 1
+                printf "| %s | %s | %s | %s | %s |\n", tc, frames, fps, enc, total
+              }' "$dir/encode.log" >> "$GITHUB_STEP_SUMMARY"
+          done
       - name: pack
         run: |
-          mv $PWD/out $PWD/SVT-AV1-HDR-static
-          tar --bz -cf SVT-AV1-HDR-static-x86.tb2 -C $PWD SVT-AV1-HDR-static
+          tar --bz -cf SVT-AV1-HDR-static-${{ matrix.arch }}.tb2 -C gcc SVT-AV1-HDR-static
+          tar --bz -cf SVT-AV1-HDR-static-${{ matrix.arch }}-llvm.tb2 -C llvm SVT-AV1-HDR-static
       - name: upload
         uses: actions/upload-artifact@v4
         with:
-          name: files-x86
-          path: "SVT-AV1-HDR-static/*"
-      - name: delete tag if exists
-        uses: ClementTsang/delete-tag-and-release@v0.4.0
-        continue-on-error: true
+          name: files-${{ matrix.artifact }}
+          path: "gcc/SVT-AV1-HDR-static/*"
+      - name: upload llvm
+        uses: actions/upload-artifact@v4
         with:
-          delete_release: true
-          tag_name: nightly
-      - name: release
-        uses: ncipollo/release-action@v1
+          name: files-${{ matrix.artifact }}-llvm
+          path: "llvm/SVT-AV1-HDR-static/*"
+      - name: upload packages
+        uses: actions/upload-artifact@v4
         with:
-          allowUpdates: true
-          artifacts: "*.tb2"
-          commit: main
-          makeLatest: true
-          tag: nightly
+          name: packages-${{ matrix.arch }}
+          path: "*.tb2"
+          retention-days: 1
 
-  build-a64:
-    runs-on: ubuntu-24.04-arm
-    container:
-      image: ghcr.io/eebssk1/debian-trixie:latest
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v2
-      - name: disable git check
-        run: git config --global safe.directory '*'
-      - name: updateNinstall
-        run: |
-          apt-get -y update && apt-get -y upgrade --autoremove --purge
-          apt-get -y install ffmpeg curl
-      - name: load toolchain
-        run: curl -sL "https://github.com/eebssk1/aio_tc_build/releases/latest/download/aarch64-linux-gnu-native.tb2" | tar -C /opt --bz -x
-      - name: get and convert video
-        shell: bash
-        run: |
-          for i in {0..2}; do
-            curl -f -L -s "https://github.com/Akatmks/build-svt-av1/raw/refs/heads/FoodMarket2/PGO.mkv.${i}" >> PGO.mkv || { echo "Failed at file $i"; exit 255; }
-          done
-          ffmpeg -i PGO.mkv -strict -1 -f yuv4mpegpipe -pix_fmt yuv420p10le PGO.y4m
-          rm -f PGO.mkv
-          mkdir PGO
-          mv PGO.y4m PGO/
-      - name: build
-        run: |
-          apt install -y yasm nasm
-          export PATH=/opt/aarch64-linux-gnu/bin:$PATH
-          export PF="$PWD/out"
-          export F="-O3 -D__1ENABLE_AGGRESSIVE_GRAPHITE9__ -funsafe-math-optimizations -fno-math-errno -march=armv8.2-a+dotprod -mtune=cortex-a76.cortex-a55 -flimit-function-alignment -falign-loops=32:14:16:12 -ffunction-sections -fdata-sections"
-          cmake -B build -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DSVT_AV1_LTO=on -DSVT_AV1_PGO=off -DBUILD_SHARED_LIBS=off -DCMAKE_POLICY_DEFAULT_CMP0069=NEW -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F" -DCMAKE_USER_MAKE_RULES_OVERRIDE="$PWD/Build/fix_lto.cmake"
-          make -C build -j3
-          make install -C build
-          mv $PF/lib/libSvtAv1Enc.a $PF/lib/libSvtAv1Enc-lto.a
-          rm -rf build
-          cmake -B build -DSVT_AV1_PGO_CUSTOM_VIDEOS="$PWD/PGO/" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PF" -DSVT_AV1_LTO=off -DSVT_AV1_PGO=on -DBUILD_SHARED_LIBS=off -DCMAKE_POLICY_DEFAULT_CMP0069=NEW -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F" -DCMAKE_USER_MAKE_RULES_OVERRIDE="$PWD/Build/fix_lto.cmake"
-          make -C build -j3 RunPGO
-          make install -C build
-          PF2=$(printf '%s' "$PF" | sed 's/[\/&]/\\&/g')
-          sed -i "s/${PF2}/\${pcfiledir}\/\.\.\/\.\./g" $PF/lib/pkgconfig/SvtAv1Enc.pc
-      - name: pack
-        run: |
-          mv $PWD/out $PWD/SVT-AV1-HDR-static
-          tar --bz -cf SVT-AV1-HDR-static-a64.tb2 -C $PWD SVT-AV1-HDR-static
-      - name: upload
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: files-arm
-          path: "SVT-AV1-HDR-static/*"
+          pattern: packages-*
+          merge-multiple: true
       - name: delete tag if exists
         uses: ClementTsang/delete-tag-and-release@v0.4.0
         continue-on-error: true
