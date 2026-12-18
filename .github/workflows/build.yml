@@ -159,6 +159,8 @@ jobs:
           merge-multiple: true
       - name: delete tag if exists
         uses: ClementTsang/delete-tag-and-release@v0.4.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         continue-on-error: true
         with:
           delete_release: true
