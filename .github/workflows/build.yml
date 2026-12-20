@@ -25,7 +25,7 @@ jobs:
             artifact: x86
             tcpu: X86
             gcc: x86_64-linux-gnu
-            llvm: LLVM-23.1.7-Linux-x64-SBr-HWt-RT6.tb2
+            llvm: LLVM-23.1.8-Linux-x64-SBr-HWt-RT6.tb2
             march: broadwell
             tune: broadwell
             gcc_flags: -Wa,-O2 -falign-loops=32:16:16:11
@@ -34,7 +34,7 @@ jobs:
             artifact: arm
             tcpu: ARM
             gcc: aarch64-linux-gnu
-            llvm: LLVM-23.1.7-Linux-a64-81r-82t-RT2.tb2
+            llvm: LLVM-23.1.8-Linux-a64-81r-82t-RT2.tb2
             march: armv8.2-a+dotprod
             tune: cortex-a76.cortex-a55
             gcc_flags: -falign-loops=32:14:16:12
@@ -55,7 +55,7 @@ jobs:
           url=https://github.com/eebssk1/aio_tc_build/releases
           curl -fsSL "$url/latest/download/${{ matrix.gcc }}-native.tb2" | tar -C /opt --bz -x
           mkdir /opt/llvm
-          curl -fsSL "$url/download/20261210_llvm/${{ matrix.llvm }}" | tar -C /opt/llvm --strip-components=1 --bz -x
+          curl -fsSL "$url/download/20261220_llvm/${{ matrix.llvm }}" | tar -C /opt/llvm --strip-components=1 --bz -x
       - name: get and convert video
         shell: bash
         run: |
