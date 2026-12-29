@@ -13,10 +13,13 @@
 #include <string.h>
 
 #include "enc_handle.h"
+#include "enc_mode_config.h"
 #include "utility.h"
 #include "pcs.h"
 #include "sequence_control_set.h"
 #include "pic_manager_process.h"
+#include "ec_process.h"
+#include "perceptual_cdef/perceptual_cdef.h"
 #include "reference_object.h"
 #include "pic_demux_results.h"
 #include "pic_manager_queue.h"
@@ -201,7 +204,12 @@ void svt_aom_init_enc_dec_segement(PictureParentControlSet* ppcs) {
     uint8_t          tile_group_cols     = MIN(tile_cols, scs->tile_group_col_count_array);
     uint8_t          tile_group_rows     = MIN(tile_rows, scs->tile_group_row_count_array);
 
-    if (tile_group_cols * tile_group_rows > 1) {
+    // Source CDEF can publish entropy rows independently within each tile
+    if (svt_aom_use_avif_row_fifos(scs) && svt_aom_use_source_cdef(&scs->static_config) &&
+        !scs->static_config.recon_enabled && !scs->static_config.stat_report) {
+        tile_group_cols = tile_cols;
+        tile_group_rows = tile_rows;
+    } else if (tile_group_cols * tile_group_rows > 1) {
         enc_dec_seg_col_cnt = MIN(enc_dec_seg_col_cnt, (uint8_t)(pic_width_in_sb / tile_group_cols));
         enc_dec_seg_row_cnt = MIN(enc_dec_seg_row_cnt, (uint8_t)(picture_height_in_sb / tile_group_rows));
     }
@@ -250,21 +258,22 @@ void svt_aom_init_enc_dec_segement(PictureParentControlSet* ppcs) {
                 tg_info_ptr->tile_group_sb_start_y;
             tg_info_ptr->tile_group_width_in_sb = tg_info_ptr->tile_group_sb_end_x - tg_info_ptr->tile_group_sb_start_x;
 
-            // Init segments within the tile group
+            // A single SB column has no bottom-left dependency to release the next row
+            const bool single_col = scs->static_config.avif && tg_info_ptr->tile_group_width_in_sb == 1;
             svt_aom_enc_dec_segments_init(ppcs->child_pcs->enc_dec_segment_ctrl[tile_group_idx],
                                           enc_dec_seg_col_cnt,
-                                          enc_dec_seg_row_cnt,
+                                          single_col ? 1 : enc_dec_seg_row_cnt,
                                           tg_info_ptr->tile_group_width_in_sb,
                                           tg_info_ptr->tile_group_height_in_sb);
-            // Enable tile parallelism in Entropy Coding stage
-            for (uint16_t s = top_left_tile_row_idx; s < bottom_right_tile_row_idx; s++) {
-                for (uint16_t d = top_left_tile_col_idx; d < bottom_right_tile_col_idx; d++) {
-                    uint16_t tileIdx                                            = s * tile_cols + d;
-                    ppcs->child_pcs->ec_info[tileIdx]->entropy_coding_tile_done = false;
-                }
-            }
-            ppcs->child_pcs->entropy_coding_pic_reset_flag = true;
         }
+    }
+
+    ppcs->pcs_total_rate                     = 0;
+    ppcs->child_pcs->entropy_tiles_remaining = 0;
+    for (int i = 0; i < tile_rows * tile_cols; ++i) {
+        EntropyTileInfo* tile = ppcs->child_pcs->ec_info[i];
+        tile->coded_rows = tile->ready_rows = 0;
+        tile->filters_done                  = false;
     }
 }
 
@@ -665,12 +674,7 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
         child_pcs->ppcs->av1_cm->child_pcs = child_pcs;
 
         // 2. Have some common information between  ChildPCS and ParentPCS.
-        child_pcs->scs = entry_ppcs->scs;
-        // if resolution has changed, and the child_pcs settings do not match scs settings, update pcs params
-        if (child_pcs->frame_width != child_pcs->scs->max_input_luma_width ||
-            child_pcs->frame_height != child_pcs->scs->max_input_luma_height) {
-            pcs_update_param(child_pcs, entry_ppcs->enc_mode);
-        }
+        child_pcs->scs                  = entry_ppcs->scs;
         child_pcs->picture_number       = entry_ppcs->picture_number;
         child_pcs->slice_type           = entry_ppcs->slice_type;
         child_pcs->temporal_layer_index = entry_ppcs->temporal_layer_index;
@@ -678,6 +682,21 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
         child_pcs->ppcs->total_num_bits = 0;
         child_pcs->enc_mode             = entry_ppcs->enc_mode;
         child_pcs->b64_total_count      = entry_ppcs->b64_total_count;
+
+        // A pooled child PCS can switch between intra and inter pictures
+        const bool sobel = child_pcs->slice_type == I_SLICE &&
+            svt_aom_get_sobel_partition_level(entry_scs_ptr->static_config.enc_mode, entry_scs_ptr->allintra);
+        const bool sobel_changed = child_pcs->sobel_partition_enabled != sobel && child_pcs->color_format != EB_YUV444;
+        child_pcs->sobel_partition_enabled = sobel;
+        const bool resolution_changed      = child_pcs->frame_width != entry_scs_ptr->max_input_luma_width ||
+            child_pcs->frame_height != entry_scs_ptr->max_input_luma_height;
+        EbErrorType err = EB_ErrorNone;
+        if (resolution_changed) {
+            err = pcs_update_param(child_pcs, entry_ppcs->enc_mode);
+        } else if (sobel_changed) {
+            err = svt_aom_setup_mi_grid(child_pcs, entry_scs_ptr->sb_size);
+        }
+        CHECK_REPORT_ERROR(err == EB_ErrorNone, enc_ctx->app_callback_ptr, err);
 
         child_pcs->enc_dec_coded_sb_count = 0;
         child_pcs->sb_final_blk_arr_used  = 0;
@@ -729,31 +748,32 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
 
         child_pcs->sb_total_count = pic_width_in_sb * pic_height_in_sb;
 
-        // force re-ctor sb_ptr since child_pcs_ptrs are reused, and sb_ptr could be
-        // altered by superres tool when coding previous pictures
-        if (scs->static_config.superres_mode > SUPERRES_NONE || scs->static_config.resize_mode > RESIZE_NONE) {
+        const bool resize = scs->static_config.superres_mode > SUPERRES_NONE ||
+            scs->static_config.resize_mode > RESIZE_NONE;
+        if (sobel_changed || resolution_changed || resize) {
             // Modify sb_prt_array in child pcs
             uint16_t sb_index;
             uint16_t sb_origin_x = 0;
             uint16_t sb_origin_y = 0;
             for (sb_index = 0; sb_index < child_pcs->sb_total_count; ++sb_index) {
                 svt_aom_largest_coding_unit_dctor(child_pcs->sb_ptr_array[sb_index]);
-                svt_aom_largest_coding_unit_ctor(child_pcs->sb_ptr_array[sb_index],
-                                                 (uint8_t)scs->sb_size,
-                                                 (uint16_t)(sb_origin_x * scs->sb_size),
-                                                 (uint16_t)(sb_origin_y * scs->sb_size),
-                                                 (uint16_t)sb_index,
-                                                 child_pcs->enc_mode,
-                                                 scs->static_config.rtc,
-                                                 scs->allintra,
-                                                 child_pcs);
+                err = svt_aom_largest_coding_unit_ctor(child_pcs->sb_ptr_array[sb_index],
+                                                       (uint8_t)scs->sb_size,
+                                                       (uint16_t)(sb_origin_x * scs->sb_size),
+                                                       (uint16_t)(sb_origin_y * scs->sb_size),
+                                                       (uint16_t)sb_index,
+                                                       child_pcs->enc_mode,
+                                                       scs->static_config.rtc,
+                                                       scs->allintra,
+                                                       child_pcs);
+                CHECK_REPORT_ERROR(err == EB_ErrorNone, enc_ctx->app_callback_ptr, err);
                 // Increment the Order in coding order (Raster Scan Order)
                 sb_origin_y = (sb_origin_x == pic_width_in_sb - 1) ? sb_origin_y + 1 : sb_origin_y;
                 sb_origin_x = (sb_origin_x == pic_width_in_sb - 1) ? 0 : sb_origin_x + 1;
             }
 
             // reset input_frame16bit to align with enhanced_pic
-            if (SVT_EFFECTIVE_BIT_DEPTH(scs->static_config.encoder_bit_depth) > EB_EIGHT_BIT) {
+            if (resize && SVT_EFFECTIVE_BIT_DEPTH(scs->static_config.encoder_bit_depth) > EB_EIGHT_BIT) {
                 svt_aom_copy_buffer_info(entry_ppcs->enhanced_pic, child_pcs->input_frame16bit);
             }
         }

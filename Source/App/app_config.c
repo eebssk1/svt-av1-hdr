@@ -234,6 +234,7 @@
 #define ENABLE_QMPSNR_TOKEN "--enable-qmpsnr"
 #define NOISE_ADAPTIVE_FILTERING_TOKEN "--noise-adaptive-filtering"
 #define CDEF_SCALING_TOKEN "--cdef-scaling"
+#define ALT_CDEF_TOKEN "--enable-alt-cdef"
 
 static EbErrorType validate_error(EbErrorType err, const char* token, const char* value) {
     switch (err) {
@@ -1000,7 +1001,8 @@ ConfigDescription config_entry_specific[] = {
     {FAST_DECODE_TOKEN, "Fast Decoder levels, default is 0 [0-2]"},
 #endif
     // --- start: ALTREF_FILTERING_SUPPORT
-    {ENABLE_TF_TOKEN, "Enable ALT-REF (temporally filtered) frames, default is 1 [0-2]"},
+    {ENABLE_TF_TOKEN,
+     "Temporal filtering, 0 off, 1 manual (default), 2 adaptive, 3 manual on all random-access frames"},
     {ENABLE_TF_KEY_TOKEN, "Enable MCTF for key frames, default is 1 [0-1]"},
     {ENABLE_OVERLAYS,
      "Enable the insertion of overlayer pictures which will be used as an additional reference "
@@ -1154,6 +1156,8 @@ ConfigDescription config_entry_psychovisual[] = {
      "on 2: default tune behavior, 3: CDEF only, 4: restoration only)]"},
     {CDEF_SCALING_TOKEN,
      "Controls scaling of the CDEF strength computation, default is 15 (1x scaling) [1: minimum, 8: ~0.5x, 30: 2x]"},
+    // Alt CDEF
+    {ALT_CDEF_TOKEN, "Select alternative CDEF mode [-1: automatic, 0-4, 4: perceptual CDEF]"},
     // Termination
     {NULL, NULL}};
 
@@ -1386,7 +1390,7 @@ ConfigEntry config_entry[] = {
     {NOISE_NORM_STRENGTH_TOKEN, "NoiseNormStrength", set_cfg_generic_token},
 
     //Keyframe temporal filtering strength
-    {KF_TF_STRENGTH_FILTER_TOKEN, "KeyframeTemporalFilteringStrength", set_cfg_generic_token},
+    {KF_TF_STRENGTH_FILTER_TOKEN, "KFTemporalFilteringStrength", set_cfg_generic_token},
 
     // Alt lambda factors
     {ALT_LAMBDA_FACTORS_TOKEN, "AltLambdaFactors", set_cfg_generic_token},
@@ -1409,6 +1413,9 @@ ConfigEntry config_entry[] = {
 
     // CDEF scaling
     {CDEF_SCALING_TOKEN, "CDEFScaling", set_cfg_generic_token},
+
+    // Alt CDEF
+    {ALT_CDEF_TOKEN, "AltCDEF", set_cfg_generic_token},
 
     // Termination
     {NULL, NULL, NULL}};

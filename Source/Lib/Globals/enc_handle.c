@@ -61,6 +61,7 @@
 
 #include "pack_unpack_c.h"
 #include "enc_mode_config.h"
+#include "perceptual_cdef/perceptual_cdef.h"
 #include "hash.h"
 
 #ifdef ARCH_X86_64
@@ -256,12 +257,25 @@ void set_segments_numbers(SequenceControlSet* scs) {
         : (scs->super_block_size == 128) ? MAX((int32_t)((scs->max_input_luma_width + 64) / 128), 1)
                                          : MAX((int32_t)((scs->max_input_luma_width + 32) / 64), 1);
 
+    // Give a partial final SB its own wavefront segment for AVIF
+    if (scs->static_config.avif && lp > PARALLEL_LEVEL_1 &&
+        !is_pic_dimension_single_sb(scs->super_block_size, scs->max_input_luma_width) &&
+        !is_pic_dimension_single_sb(scs->super_block_size, scs->max_input_luma_height)) {
+        scs->enc_dec_segment_row_count_array = DIVIDE_AND_CEIL(scs->max_input_luma_height, scs->super_block_size);
+        scs->enc_dec_segment_col_count_array = DIVIDE_AND_CEIL(scs->max_input_luma_width, scs->super_block_size);
+    }
+
     scs->me_segment_row_count_array = scs->tf_segment_row_count = (lp == PARALLEL_LEVEL_1) ? 1
         : (((scs->max_input_luma_height + 32) / BLOCK_SIZE_64) < 6)                        ? 1
                                                                                            : 8;
     scs->me_segment_col_count_array = scs->tf_segment_column_count = (lp == PARALLEL_LEVEL_1) ? 1
         : (((scs->max_input_luma_width + 32) / BLOCK_SIZE_64) < 10)                           ? 1
                                                                                               : 6;
+
+    // AVIF needs only one ME completion task to reach initial rate control
+    if (scs->static_config.avif) {
+        scs->me_segment_row_count_array = scs->me_segment_col_count_array = 1;
+    }
 
     // Jing:
     // A tile group can be consisted by 1 tile or NxM tiles.
@@ -307,8 +321,23 @@ void set_segments_numbers(SequenceControlSet* scs) {
         : scs->input_resolution <= INPUT_SIZE_1080p_RANGE     ? MIN(rest_seg_w, 6)
                                                               : MIN(rest_seg_w, 9);
     scs->rest_segment_row_count    = (lp == PARALLEL_LEVEL_1) ? 1
-        : scs->input_resolution <= INPUT_SIZE_1080p_RANGE     ? MIN(rest_seg_h, 4)
+           : scs->input_resolution <= INPUT_SIZE_1080p_RANGE  ? MIN(rest_seg_h, 4)
                                                               : MIN(rest_seg_h, 6);
+
+    if (scs->static_config.avif) {
+        const EbSvtAv1EncConfiguration* config     = &scs->static_config;
+        const EncMode                   enc_mode   = SVT_ENC_MODE(config->enc_mode);
+        const uint8_t                   cdef_level = svt_aom_get_cdef_search_level_allintra(
+            enc_mode, scs->input_resolution, config->fast_decode, config->cdef_level);
+        // Keep one completion task for disabled or no-search CDEF
+        if (cdef_level == 0 || svt_aom_use_source_cdef(config) || (cdef_level == 10 && !config->alt_cdef)) {
+            scs->cdef_segment_column_count = scs->cdef_segment_row_count = 1;
+        }
+        if (!CONFIG_ENABLE_RESTORATION ||
+            !svt_aom_get_enable_restoration_allintra(enc_mode, config->enable_restoration_filtering)) {
+            scs->rest_segment_column_count = scs->rest_segment_row_count = 1;
+        }
+    }
 
     // Low-delay ME segment right-sizing, gated to <=540p (INPUT_SIZE_480p_RANGE).
     //
@@ -664,13 +693,15 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
     uint32_t max_pa_proc, max_me_proc, max_tpl_proc, max_mdc_proc, max_md_proc, max_ec_proc, max_dlf_proc,
         max_cdef_proc, max_rest_proc;
 
-    max_pa_proc  = max_input;
-    max_me_proc  = max_me * tot_me_segs;
+    // A still image needs one picture-analysis task and one ME completion task
+    max_pa_proc  = scs->static_config.avif ? 1 : max_input;
+    max_me_proc  = scs->static_config.avif ? 1 : max_me * tot_me_segs;
     max_tpl_proc = scs->tpl ? get_max_wavefronts(scs->max_input_luma_width, scs->max_input_luma_height, 64) : 1;
     max_mdc_proc = scs->picture_control_set_pool_init_count_child;
     max_md_proc  = scs->picture_control_set_pool_init_count_child *
         get_max_wavefronts(scs->max_input_luma_width, scs->max_input_luma_height, scs->super_block_size);
-    max_ec_proc = scs->picture_control_set_pool_init_count_child;
+    // AVIF has one picture in flight, but each tile has an independent entropy coder
+    max_ec_proc = scs->static_config.avif ? tot_tiles : scs->picture_control_set_pool_init_count_child;
     // Low-delay is picture-serial, so MD/EC parallelize only across tiles. Raise
     // their ceilings to the tile count and target ld_workers below, which doubles
     // per --lp level (matching the core-count brackets) so the thread count
@@ -714,9 +745,10 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
         scs->total_process_init_count += (scs->tpl_disp_process_init_count = clamp(6, 1, max_tpl_proc));
         scs->total_process_init_count += (scs->mode_decision_configuration_process_init_count = clamp(
                                               1, 1, max_mdc_proc));
-        scs->total_process_init_count +=
-            (scs->enc_dec_process_init_count = clamp(
-                 WORKERS_COUNT(3), scs->picture_control_set_pool_init_count_child, max_md_proc));
+        scs->total_process_init_count += (scs->enc_dec_process_init_count = clamp(
+                                              WORKERS_COUNT(scs->static_config.avif ? 7 : 3),
+                                              scs->picture_control_set_pool_init_count_child,
+                                              max_md_proc));
         scs->total_process_init_count += (scs->entropy_coding_process_init_count = clamp(
                                               WORKERS_COUNT(1), 1, max_ec_proc));
         scs->total_process_init_count += (scs->dlf_process_init_count = clamp(1, 1, max_dlf_proc));
@@ -731,9 +763,10 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
         scs->total_process_init_count += (scs->tpl_disp_process_init_count = clamp(6, 1, max_tpl_proc));
         scs->total_process_init_count += (scs->mode_decision_configuration_process_init_count = clamp(
                                               2, 1, max_mdc_proc));
-        scs->total_process_init_count +=
-            (scs->enc_dec_process_init_count = clamp(
-                 WORKERS_COUNT(5), scs->picture_control_set_pool_init_count_child, max_md_proc));
+        scs->total_process_init_count += (scs->enc_dec_process_init_count = clamp(
+                                              WORKERS_COUNT(scs->static_config.avif ? 7 : 5),
+                                              scs->picture_control_set_pool_init_count_child,
+                                              max_md_proc));
         scs->total_process_init_count += (scs->entropy_coding_process_init_count = clamp(
                                               WORKERS_COUNT(2), 1, max_ec_proc));
         scs->total_process_init_count += (scs->dlf_process_init_count = clamp(2, 1, max_dlf_proc));
@@ -751,9 +784,10 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
         scs->total_process_init_count += (scs->tpl_disp_process_init_count = clamp(6, 1, max_tpl_proc));
         scs->total_process_init_count += (scs->mode_decision_configuration_process_init_count = clamp(
                                               3, 1, max_mdc_proc));
-        scs->total_process_init_count +=
-            (scs->enc_dec_process_init_count = clamp(
-                 WORKERS_COUNT(6), scs->picture_control_set_pool_init_count_child, max_md_proc));
+        scs->total_process_init_count += (scs->enc_dec_process_init_count = clamp(
+                                              WORKERS_COUNT(scs->static_config.avif ? 8 : 6),
+                                              scs->picture_control_set_pool_init_count_child,
+                                              max_md_proc));
         scs->total_process_init_count += (scs->entropy_coding_process_init_count = clamp(
                                               WORKERS_COUNT(4), 1, max_ec_proc));
         scs->total_process_init_count += (scs->dlf_process_init_count = clamp(3, 1, max_dlf_proc));
@@ -1401,6 +1435,7 @@ EB_API EbErrorType svt_av1_enc_init(EbComponentType* svt_enc_component) {
     SequenceControlSet* scs            = enc_handle_ptr->scs_instance->scs;
     EbColorFormat       color_format   = scs->static_config.encoder_color_format;
     const bool          single_thread  = (scs->lp == 1);
+    const bool          avif_row_fifos = svt_aom_use_avif_row_fifos(scs);
 
     svt_aom_setup_common_rtcd_internal(scs->static_config.use_cpu_flags);
     svt_aom_setup_rtcd_internal(scs->static_config.use_cpu_flags);
@@ -1919,7 +1954,7 @@ EB_API EbErrorType svt_av1_enc_init(EbComponentType* svt_enc_component) {
         EB_NEW(enc_handle_ptr->dlf_results_resource_ptr,
                svt_system_resource_ctor,
                scs->dlf_fifo_init_count,
-               scs->dlf_process_init_count,
+               scs->dlf_process_init_count + (avif_row_fifos ? scs->enc_dec_process_init_count : 0),
                scs->cdef_process_init_count,
                dlf_results_creator,
                &delf_result_init_data,
@@ -1945,7 +1980,8 @@ EB_API EbErrorType svt_av1_enc_init(EbComponentType* svt_enc_component) {
         EB_NEW(enc_handle_ptr->rest_results_resource_ptr,
                svt_system_resource_ctor,
                scs->rest_fifo_init_count,
-               scs->rest_process_init_count,
+               scs->rest_process_init_count +
+                   (avif_row_fifos ? scs->enc_dec_process_init_count + scs->cdef_process_init_count : 0),
                scs->entropy_coding_process_init_count,
                rest_results_creator,
                &rest_result_init_data,
@@ -3464,6 +3500,10 @@ static void derive_tf_params(SequenceControlSet* scs) {
         tf_level = 9;
     }
     tf_controls(scs, tf_level);
+    // Fast presets omit the non-base controls. Higher layers still use the shorter L1 reference window.
+    if (scs->static_config.enable_tf == 3 && !scs->tf_params_per_type[2].enabled) {
+        scs->tf_params_per_type[2] = scs->tf_params_per_type[1];
+    }
 }
 
 /*
@@ -4020,6 +4060,7 @@ void set_qp_based_th_scaling_ctrls_all_intra(SequenceControlSet* scs) {
 static void set_param_based_on_input(SequenceControlSet* scs) {
     const bool allintra = scs->allintra;
     const bool rtc_tune = scs->static_config.rtc;
+    const bool vbr      = scs->static_config.rate_control_mode == SVT_AV1_RC_MODE_VBR;
     set_multi_pass_params(scs);
 
     // superres_mode and resize_mode may be updated,
@@ -4297,6 +4338,7 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
             scs->static_config.noise_size = -1;
         }
     }
+
     bool    disallow_nsq  = true;
     uint8_t allow_HVA_HVB = 0;
     uint8_t allow_HV4     = 0;
@@ -4305,14 +4347,8 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     uint8_t no_8x4_4x8    = 1;
     uint8_t no_16x8_8x16  = 1;
     for (uint8_t coeff_lvl = 0; coeff_lvl <= HIGH_LVL + 1; coeff_lvl++) {
-        uint8_t nsq_geom_level;
-        if (scs->allintra) {
-            nsq_geom_level = svt_aom_get_nsq_geom_level_allintra(scs->static_config.enc_mode);
-        } else if (scs->static_config.rtc) {
-            nsq_geom_level = svt_aom_get_nsq_geom_level_rtc();
-        } else {
-            nsq_geom_level = svt_aom_get_nsq_geom_level_default(scs->static_config.enc_mode, coeff_lvl);
-        }
+        uint8_t nsq_geom_level = svt_aom_get_nsq_geom_level_for_alloc(
+            scs->static_config.enc_mode, coeff_lvl, scs->allintra, scs->static_config.rtc, true);
         disallow_nsq               = MIN(disallow_nsq, nsq_geom_level == 0);
         uint8_t temp_allow_HVA_HVB = 0, temp_allow_HV4 = 0;
         svt_aom_set_nsq_geom_ctrls(NULL, nsq_geom_level, &temp_allow_HVA_HVB, &temp_allow_HV4, &min_nsq_bsize);
@@ -4324,16 +4360,13 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     }
 
     bool disallow_8x8;
-    bool disallow_4x4;
+    bool disallow_4x4 = svt_aom_get_disallow_4x4(scs->static_config.enc_mode, scs->allintra, scs->static_config.rtc);
     if (scs->allintra) {
-        disallow_4x4 = svt_aom_get_disallow_4x4_allintra(scs->static_config.enc_mode);
         disallow_8x8 = svt_aom_get_disallow_8x8_allintra();
     } else if (scs->static_config.rtc) {
-        disallow_4x4 = svt_aom_get_disallow_4x4_rtc();
         disallow_8x8 = svt_aom_get_disallow_8x8_rtc(
             scs->static_config.enc_mode, scs->max_input_luma_width, scs->max_input_luma_height);
     } else {
-        disallow_4x4 = svt_aom_get_disallow_4x4_default(scs->static_config.enc_mode);
         disallow_8x8 = svt_aom_get_disallow_8x8_default();
     }
     if (scs->static_config.encoder_color_format == EB_YUV444) {
@@ -4441,7 +4474,8 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     // set to 1 if multipass and less than 200 frames in resourcecordination
     scs->is_short_clip = scs->static_config.gop_constraint_rc ? 1 : 0;
     if (allintra || scs->static_config.aq_mode == 1 || scs->static_config.scene_change_detection == 1 ||
-        scs->vq_ctrls.sharpness_ctrls.tf == 1 || scs->static_config.enable_variance_boost || scs->static_config.rtc) {
+        scs->vq_ctrls.sharpness_ctrls.tf == 1 || scs->static_config.enable_variance_boost || scs->static_config.rtc ||
+        svt_aom_use_source_cdef(&scs->static_config)) {
         scs->calculate_variance = 1;
     } else {
         scs->calculate_variance = 0;
@@ -4456,7 +4490,8 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
 
     scs->stats_based_sb_lambda_modulation = (scs->static_config.enc_mode <= (rtc_tune ? ENC_M10 : ENC_M11)) ? 1 : 0;
 
-    scs->fast_aa_aware_screen_detection_mode = (scs->static_config.enc_mode >= ENC_M3) ? 1 : 0;
+    const EncMode preset  = scs->static_config.enc_mode;
+    scs->sc_aa_block_step = vbr && scs->passes == 2 ? 2 : preset < ENC_M3 ? 1 : preset < ENC_M6 ? 2 : 4;
 }
 
 #if CONFIG_ENABLE_FAST_DECODE_3
@@ -4793,43 +4828,32 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->is_16bit_pipeline = ((config_struct->encoder_bit_depth) > EB_EIGHT_BIT) ? true : false;
     scs->subsampling_x     = (scs->chroma_format_idc == EB_YUV444 ? 0 : 1);
     scs->subsampling_y     = (scs->chroma_format_idc >= EB_YUV422 ? 0 : 1);
-    // Force screen-content detection OFF when allintra
-    const bool allintra = scs->allintra;
-    const bool rtc      = SVT_RTC_TUNE(scs);
-    if (allintra) {
-        if (config_struct->screen_content_mode <= 1) {
-            scs->static_config.screen_content_mode = config_struct->screen_content_mode;
-        } else if (scs->static_config.enc_mode <= ENC_M7) {
-            scs->static_config.screen_content_mode = 3;
-        } else {
-            scs->static_config.screen_content_mode = 0;
+
+    const uint32_t scm = config_struct->screen_content_mode;
+    if (scs->allintra && scs->static_config.enc_mode > ENC_M7) {
+        scs->static_config.screen_content_mode = scm <= 1 ? scm : 0;
+        if (scm > 1) {
             SVT_WARN(
-                "Screen-content detection and tools are disabled for all-intra coding at M8 and above; forcing NSC "
-                "path\n");
+                "Screen-content detection and tools are disabled for all-intra coding at M8 and above; "
+                "forcing NSC path\n");
         }
-    } else if (rtc) {
-        if (config_struct->screen_content_mode <= 1 && scs->static_config.enc_mode <= ENC_M8) {
-            scs->static_config.screen_content_mode = config_struct->screen_content_mode;
-        } else if (scs->static_config.enc_mode <= ENC_M8) {
-            scs->static_config.screen_content_mode = 3;
-        } else {
-            scs->static_config.screen_content_mode = 0;
-            SVT_WARN(
-                "Screen-content detection and tools are disabled for RTC mode coding at M9 and above; forcing NSC "
-                "path\n");
+    } else if (scs->static_config.tune == TUNE_IQ) {
+        scs->static_config.screen_content_mode = 3;
+        if (scm <= 1) {
+            SVT_WARN("Tune IQ overrides SCM with anti-aliasing-aware screen-content detection\n");
         }
+    } else if (scs->static_config.enc_mode > ENC_M8) {
+        scs->static_config.screen_content_mode = 0;
+        SVT_WARN(
+            "Screen-content detection and tools are disabled for %s mode coding at M9 and above; "
+            "forcing NSC path\n",
+            SVT_RTC_TUNE(scs)                                    ? "RTC"
+                : scs->static_config.pred_structure == LOW_DELAY ? "LD"
+                                                                 : "RA");
     } else {
-        if (config_struct->screen_content_mode <= 1 && scs->static_config.enc_mode <= ENC_M8) {
-            scs->static_config.screen_content_mode = config_struct->screen_content_mode;
-        } else if (scs->static_config.enc_mode <= ENC_M8) {
-            scs->static_config.screen_content_mode = 3;
-        } else {
-            scs->static_config.screen_content_mode = 0;
-            SVT_WARN(
-                "Screen-content detection and tools are disabled for RA mode coding at M9 and above; forcing NSC "
-                "path\n");
-        }
+        scs->static_config.screen_content_mode = scm <= 1 ? scm : 3;
     }
+
     // Annex A parameters
     scs->static_config.profile = config_struct->profile;
     // The default Main Profile cannot signal full-resolution chroma. Resolve
@@ -5067,6 +5091,11 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     // Noise adaptive filtering
     scs->static_config.noise_adaptive_filtering = config_struct->noise_adaptive_filtering;
 
+    // Resolve the default after tune selection
+    scs->static_config.alt_cdef = config_struct->alt_cdef == DEFAULT
+        ? (scs->static_config.tune == TUNE_IQ ? ALT_CDEF_SOURCE_ONLY : 0)
+        : config_struct->alt_cdef;
+
     // CDEF scaling
     scs->static_config.cdef_scaling = config_struct->cdef_scaling;
 
@@ -5076,9 +5105,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
 
     // Override settings for Still IQ tune
     if (scs->static_config.tune == TUNE_IQ) {
-        SVT_WARN(
-            "Tune IQ overrides: sharpness, Var. Boost strength/curve, enable-qm and min/max level, max TX size and "
-            "SCM\n");
+        SVT_WARN("Tune IQ overrides: sharpness, Var. Boost strength/curve, enable-qm and min/max level, max TX size\n");
         scs->static_config.enable_qm               = 1;
         scs->static_config.min_qm_level            = 4;
         scs->static_config.max_qm_level            = 10;
@@ -5089,7 +5116,6 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
         scs->static_config.variance_boost_strength = 3;
         scs->static_config.variance_boost_curve    = 2;
         scs->static_config.max_tx_size             = scs->static_config.qp <= 45 ? 32 : 64;
-        scs->static_config.screen_content_mode     = 3;
     } else if (scs->static_config.tune == TUNE_MS_SSIM) {
         SVT_WARN("Tune MS_SSIM overrides: sharpness, Var. Boost strength/curve, enable-qm and min/max level\n");
         scs->static_config.enable_qm               = 1;
@@ -5139,6 +5165,10 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
 EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_component,
                                              EbSvtAv1EncConfiguration* config_struct) {
     if (svt_enc_component == NULL || config_struct == NULL) {
+        return EB_ErrorBadParameter;
+    }
+    if (config_struct->enable_tf > 3) {
+        SVT_ERROR("Temporal filtering mode must be 0 (off), 1 (manual), 2 (adaptive), or 3 (all frames)\n");
         return EB_ErrorBadParameter;
     }
 
@@ -6227,7 +6257,7 @@ EB_API const char* svt_hdr_get_version(void) {
 
 EB_API void svt_av1_print_version(void) {
     SVT_INFO("-------------------------------------------\n");
-    SVT_INFO("SVT [version]:\tSVT-AV1-HDR Encoder Lib %s \"Ratchet\"\n", SVT_AV1_CVS_VERSION);
+    SVT_INFO("SVT [version]:\tSVT-AV1-HDR Encoder Lib %s \"Trazyn\"\n", SVT_AV1_CVS_VERSION);
     const char* compiler =
 #if defined(__clang__) && defined(__apple_build_version__)
         __VERSION__ "\t"

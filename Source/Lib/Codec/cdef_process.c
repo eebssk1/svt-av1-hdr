@@ -17,6 +17,7 @@
 #include "cdef_process.h"
 #include "cdef_copy.h"
 #include "enc_dec_results.h"
+#include "ec_process.h"
 #include "svt_threads.h"
 #include "reference_object.h"
 #include "enc_cdef.h"
@@ -25,6 +26,7 @@
 #include "sequence_control_set.h"
 #include "utility.h"
 #include "pcs.h"
+#include "perceptual_cdef/perceptual_cdef.h"
 #include "resize.h"
 #include "super_res.h"
 
@@ -211,6 +213,7 @@ static void svt_av1_superres_upscale_frame(struct Av1Common* cm, PictureControlS
 typedef struct CdefContext {
     EbFifo* cdef_input_fifo_ptr;
     EbFifo* cdef_output_fifo_ptr;
+    EbFifo* syntax_entropy_fifo_ptr;
     // Hoisted per-thread CDEF search scratch (were large on-stack arrays).
     uint16_t* tmp_dst; // 1 << (MAX_SB_SIZE_LOG2 * 2)
 #if !CDEF_8BITS_PATH || CONFIG_ENABLE_HIGH_BIT_DEPTH
@@ -249,7 +252,16 @@ EbErrorType svt_aom_cdef_context_ctor(EbThreadContext* thread_ctx, const EbEncHa
     cdef_ctx->cdef_output_fifo_ptr = svt_system_resource_get_producer_fifo(enc_handle_ptr->cdef_results_resource_ptr,
                                                                            index);
 
-    // Hoisted per-thread CDEF search scratch (previously large on-stack arrays).
+    const SequenceControlSet* scs = enc_handle_ptr->scs_instance->scs;
+    if (svt_aom_use_avif_row_fifos(scs)) {
+        cdef_ctx->syntax_entropy_fifo_ptr = svt_system_resource_get_producer_fifo(
+            enc_handle_ptr->rest_results_resource_ptr,
+            scs->rest_process_init_count + scs->enc_dec_process_init_count + index);
+    }
+
+    if (!svt_aom_cdef_search_possible(&scs->static_config)) {
+        return EB_ErrorNone;
+    }
     EB_MALLOC_ALIGNED_ARRAY(cdef_ctx->tmp_dst, 1 << (MAX_SB_SIZE_LOG2 * 2));
 #if !CDEF_8BITS_PATH || CONFIG_ENABLE_HIGH_BIT_DEPTH
     EB_MALLOC_ALIGNED_ARRAY(cdef_ctx->inbuf, CDEF_INBUF_SIZE);
@@ -284,6 +296,21 @@ static uint64_t compute_cdef_dist(const EbByte dst, int32_t doffset, int32_t dst
     return curr_mse;
 }
 
+static INLINE uint64_t compute_cdef_search_dist(EbByte dst, int32_t doffset, int32_t dstride, uint8_t* src,
+                                                CdefList* dlist, int32_t cdef_count, BlockSize bsize,
+                                                int32_t coeff_shift, uint8_t subsampling_factor, bool is_16bit,
+                                                bool use_sad_mse) {
+    if (use_sad_mse) {
+        if (is_16bit) {
+            return compute_cdef_dist_sad_mse_16bit(
+                (uint16_t*)dst + doffset, dstride, (uint16_t*)src, dlist, cdef_count, coeff_shift);
+        }
+        return compute_cdef_dist_sad_mse_8bit(dst + doffset, dstride, src, dlist, cdef_count);
+    }
+    return compute_cdef_dist(
+        dst, doffset, dstride, src, dlist, cdef_count, bsize, coeff_shift, subsampling_factor, is_16bit);
+}
+
 /* Search for the best filter strength pair for each 64x64 filter block.
  *
  * For each 64x64 filter block and each plane, search the allowable filter strength pairs.
@@ -302,6 +329,7 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
     const uint32_t x_b64_end_idx   = SEGMENT_END_IDX(x_seg_idx, b64_pic_width, pcs->cdef_segments_column_count);
     const uint32_t y_b64_start_idx = SEGMENT_START_IDX(y_seg_idx, b64_pic_height, pcs->cdef_segments_row_count);
     const uint32_t y_b64_end_idx   = SEGMENT_END_IDX(y_seg_idx, b64_pic_height, pcs->cdef_segments_row_count);
+    assert(y_b64_end_idx <= b64_pic_height);
 
     const int32_t       mi_rows                    = cm->mi_rows;
     const int32_t       mi_cols                    = cm->mi_cols;
@@ -321,11 +349,17 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
     const int32_t       coeff_shift = AOMMAX(scs->static_config.encoder_bit_depth - 8, 0);
     const int32_t       nvfb        = (mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
     const int32_t       nhfb        = (mi_cols + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
-    const int32_t       damping     = 3 + (frm_hdr->quantization_params.base_q_idx >> 6);
-    const int32_t       num_planes  = 3;
-    const bool          sb64        = scs->seq_header.sb_size == BLOCK_64X64;
-    CdefList            dlist_local[MI_SIZE_128X128 * MI_SIZE_128X128];
-    CdefList*           dlist;
+    const uint8_t       base_qindex = frm_hdr->quantization_params.base_q_idx;
+    const int32_t       damping     = 3 + (base_qindex >> 6);
+    const bool          alt_cdef    = scs->static_config.alt_cdef && scs->static_config.alt_cdef < ALT_CDEF_SOURCE_ONLY;
+
+    // Set the cost of ineligible chroma strengths above the maximum distortion of both planes in a 128x128 block
+    const uint64_t disabled_chroma_cost = alt_cdef ? UINT32_MAX : default_mse_uv * 64;
+
+    const int32_t num_planes = 3;
+    const bool    sb64       = scs->seq_header.sb_size == BLOCK_64X64;
+    CdefList      dlist_local[MI_SIZE_128X128 * MI_SIZE_128X128];
+    CdefList*     dlist;
 
 #if CONFIG_ENABLE_HIGH_BIT_DEPTH
     const bool is_16bit = SVT_EFFECTIVE_IS_16BIT_PIPELINE(scs->is_16bit_pipeline);
@@ -356,8 +390,9 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
     // grids with sparse, arbitrary combined strengths even in the first pass.
     CdefSearchPlan search_plan[2];
     const int      search_count = first_pass_fs_num + default_second_pass_fs_num;
-    bool           use_grid     = is_16bit && coeff_shift == 2 && svt_cdef_search_block_10bit &&
-        svt_cdef_search_block_10bit != svt_cdef_search_block_10bit_c && first_pass_fs_num >= 0 &&
+    // Use the per-strength path for alt-CDEF because the grid only computes squared error
+    bool use_grid = is_16bit && coeff_shift == 2 && svt_cdef_search_block_10bit &&
+        svt_cdef_search_block_10bit != svt_cdef_search_block_10bit_c && !alt_cdef && first_pass_fs_num >= 0 &&
         default_second_pass_fs_num >= 0 && search_count <= TOTAL_STRENGTHS;
     if (use_grid) {
         uint8_t strengths[TOTAL_STRENGTHS];
@@ -580,13 +615,16 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
                 }
 #endif
 
+                const bool use_sad_mse = alt_cdef && pli == 0 && base_qindex < 64 && plane_bsize[pli] == BLOCK_8X8 &&
+                    subsampling_factor == 1;
+
                 /* first cdef stage
                  * Perform the pri_filter strength search for the current sub_block
                  */
                 for (int gi = 0; gi < first_pass_fs_num; gi++) {
                     // Check if chroma filter is set to be tested
                     if (pli && (cdef_ctrls->default_first_pass_fs_uv[gi] == -1)) {
-                        pcs->mse_seg[1][fb_idx][gi] = default_mse_uv * 64;
+                        pcs->mse_seg[1][fb_idx][gi] = disabled_chroma_cost;
                         continue;
                     }
 
@@ -636,7 +674,7 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
                                            coeff_shift,
                                            subsampling_factor);
 #endif
-                    uint64_t curr_mse = compute_cdef_dist(
+                    uint64_t curr_mse = compute_cdef_search_dist(
                         ref[pli],
                         (lr << mi_high_l2[pli]) * stride_ref[pli] + (lc << mi_wide_l2[pli]),
                         stride_ref[pli],
@@ -646,7 +684,8 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
                         (BlockSize)plane_bsize[pli],
                         coeff_shift,
                         subsampling_factor,
-                        is_16bit);
+                        is_16bit,
+                        use_sad_mse);
 
                     if (pli < 2) {
                         pcs->mse_seg[pli][fb_idx][gi] = curr_mse * subsampling_factor;
@@ -661,7 +700,7 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
                 for (int gi = first_pass_fs_num; gi < first_pass_fs_num + default_second_pass_fs_num; gi++) {
                     // Check if chroma filter is set to be tested
                     if (pli && (cdef_ctrls->default_second_pass_fs_uv[gi - first_pass_fs_num] == -1)) {
-                        pcs->mse_seg[1][fb_idx][gi] = default_mse_uv * 64;
+                        pcs->mse_seg[1][fb_idx][gi] = disabled_chroma_cost;
                         continue;
                     }
 
@@ -711,7 +750,7 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
                                            coeff_shift,
                                            subsampling_factor);
 #endif
-                    uint64_t curr_mse = compute_cdef_dist(
+                    uint64_t curr_mse = compute_cdef_search_dist(
                         ref[pli],
                         (lr << mi_high_l2[pli]) * stride_ref[pli] + (lc << mi_wide_l2[pli]),
                         stride_ref[pli],
@@ -721,7 +760,8 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
                         (BlockSize)plane_bsize[pli],
                         coeff_shift,
                         subsampling_factor,
-                        is_16bit);
+                        is_16bit,
+                        use_sad_mse);
 
                     if (pli < 2) {
                         pcs->mse_seg[pli][fb_idx][gi] = curr_mse * subsampling_factor;
@@ -734,67 +774,91 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
     }
 }
 
+static INLINE uint8_t cdef_scale_strength(uint8_t strength, uint8_t scaling) {
+    int pri_strength = strength / CDEF_SEC_STRENGTHS;
+    int sec_strength = strength % CDEF_SEC_STRENGTHS;
+
+    // Secondary strength 4 is signaled as 3
+    sec_strength += sec_strength == 3;
+    pri_strength = (pri_strength * scaling + 7) / 15;
+    sec_strength = (sec_strength * scaling + 7) / 15;
+
+    // Round secondary strength 3 down to 2 and encode 4 or more as 3
+    pri_strength = AOMMIN(pri_strength, CDEF_PRI_STRENGTHS - 1);
+    sec_strength = AOMMIN(sec_strength - (sec_strength == 3), CDEF_SEC_STRENGTHS - 1);
+    return pri_strength * CDEF_SEC_STRENGTHS + sec_strength;
+}
+
+static void finalize_cdef_strengths(PictureParentControlSet* ppcs, bool cdef_enabled) {
+    CdefParams*   params = &ppcs->frm_hdr.cdef_params;
+    const int32_t count  = ppcs->nb_cdef_strengths;
+
+    // Save unscaled strengths so reference reuse applies the multiplier only once
+    if (ppcs->ref_pic_wrapper) {
+        EbReferenceObject* ref      = (EbReferenceObject*)ppcs->ref_pic_wrapper->object_ptr;
+        ref->ref_cdef_strengths_num = count;
+        svt_memcpy(ref->ref_cdef_strengths[0], params->cdef_y_strength, count);
+        svt_memcpy(ref->ref_cdef_strengths[1], params->cdef_uv_strength, count);
+    }
+
+    const uint8_t scaling = ppcs->scs->static_config.cdef_scaling;
+    if (cdef_enabled && scaling != 15) {
+        for (int32_t i = 0; i < count; ++i) {
+            params->cdef_y_strength[i]  = cdef_scale_strength(params->cdef_y_strength[i], scaling);
+            params->cdef_uv_strength[i] = cdef_scale_strength(params->cdef_uv_strength[i], scaling);
+        }
+    }
+}
+
 /******************************************************
  * CDEF Kernel
  ******************************************************/
 EbErrorType svt_aom_cdef_kernel_iter(void* context) {
-    // Context & SCS & PCS
-    CdefContext*        context_ptr = (CdefContext*)context;
-    PictureControlSet*  pcs;
-    SequenceControlSet* scs;
-
-    //// Input
+    CdefContext*     context_ptr = (CdefContext*)context;
     EbObjectWrapper* dlf_results_wrapper;
-    DlfResults*      dlf_results;
-
-    //// Output
-    EbObjectWrapper* cdef_results_wrapper;
-
-    FrameHeader* frm_hdr;
-
-    // Get DLF Results
     EB_GET_FULL_OBJECT(context_ptr->cdef_input_fifo_ptr, &dlf_results_wrapper);
 
-    dlf_results                   = (DlfResults*)dlf_results_wrapper->object_ptr;
-    pcs                           = (PictureControlSet*)dlf_results->pcs_wrapper->object_ptr;
-    PictureParentControlSet* ppcs = pcs->ppcs;
-    scs                           = pcs->scs;
+    DlfResults*              dlf_results = dlf_results_wrapper->object_ptr;
+    PictureControlSet*       pcs         = dlf_results->pcs_wrapper->object_ptr;
+    PictureParentControlSet* ppcs        = pcs->ppcs;
+    SequenceControlSet*      scs         = pcs->scs;
+    Av1Common*               cm          = ppcs->av1_cm;
+    FrameHeader*             frm_hdr     = &ppcs->frm_hdr;
 
-    bool       is_16bit                   = SVT_EFFECTIVE_IS_16BIT_PIPELINE(scs->is_16bit_pipeline);
-    Av1Common* cm                         = pcs->ppcs->av1_cm;
-    frm_hdr                               = &pcs->ppcs->frm_hdr;
-    CdefSearchControls* cdef_search_ctrls = &pcs->ppcs->cdef_search_ctrls;
-    if (!cdef_search_ctrls->use_reference_cdef_fs && cdef_search_ctrls->qp_strength_level != CDEF_QP_STRENGTH_YUV) {
-        if (scs->seq_header.cdef_level && pcs->ppcs->cdef_level) {
-            cdef_seg_search(context_ptr, pcs, scs, dlf_results->segment_index);
-        }
+    const bool is_16bit     = SVT_EFFECTIVE_IS_16BIT_PIPELINE(scs->is_16bit_pipeline);
+    const bool cdef_enabled = scs->seq_header.cdef_level && ppcs->cdef_level;
+    const bool search_cdef  = cdef_enabled && svt_aom_cdef_requires_search(&ppcs->cdef_search_ctrls);
+    if (search_cdef) {
+        cdef_seg_search(context_ptr, pcs, scs, dlf_results->segment_index);
     }
-    //all seg based search is done. update total processed segments. if all done, finish the search and perfrom application.
+
     svt_block_on_mutex(pcs->cdef_search_mutex);
 
     pcs->tot_seg_searched_cdef++;
     if (pcs->tot_seg_searched_cdef == pcs->cdef_segments_total_count) {
         pcs->cdef_dist_dev = -1;
-        if (scs->seq_header.cdef_level && pcs->ppcs->cdef_level) {
+        if (cdef_enabled) {
             finish_cdef_search(pcs);
-            if (ppcs->enable_restoration || pcs->ppcs->is_ref || scs->static_config.recon_enabled ||
-                scs->static_config.stat_report) {
-                // Do application iff there are non-zero filters
-                if (frm_hdr->cdef_params.cdef_y_strength[0] != 0 || frm_hdr->cdef_params.cdef_uv_strength[0] != 0 ||
-                    pcs->ppcs->nb_cdef_strengths != 1) {
-                    svt_av1_cdef_frame(scs, pcs);
-                }
-            }
         } else {
             frm_hdr->cdef_params.cdef_bits           = 0;
             frm_hdr->cdef_params.cdef_y_strength[0]  = 0;
-            pcs->ppcs->nb_cdef_strengths             = 1;
+            ppcs->nb_cdef_strengths                  = 1;
             frm_hdr->cdef_params.cdef_uv_strength[0] = 0;
         }
+        finalize_cdef_strengths(ppcs, cdef_enabled);
 
-        if (pcs->ppcs->nb_cdef_strengths == 1 && frm_hdr->cdef_params.cdef_y_strength[0] == 0 &&
+        if (search_cdef && context_ptr->syntax_entropy_fifo_ptr && svt_aom_avif_ec_can_overlap(ppcs)) {
+            /* Finalized syntax can be coded while CDEF is applied. The
+             * ordinary REST completion still owns output and lifetimes. */
+            svt_aom_post_ec_tiles(context_ptr->syntax_entropy_fifo_ptr, dlf_results->pcs_wrapper, true);
+        }
+
+        if (ppcs->nb_cdef_strengths == 1 && frm_hdr->cdef_params.cdef_y_strength[0] == 0 &&
             frm_hdr->cdef_params.cdef_uv_strength[0] == 0) {
             pcs->cdef_dist_dev = 0;
+        } else if (ppcs->enable_restoration || ppcs->is_ref || scs->static_config.recon_enabled ||
+                   scs->static_config.stat_report) {
+            svt_av1_cdef_frame(scs, pcs);
         }
 
         //restoration prep
@@ -840,8 +904,8 @@ EbErrorType svt_aom_cdef_kernel_iter(void* context) {
         }
         // ------- end: Normative upscaling - super-resolution tool
 
-        pcs->rest_segments_column_count = scs->rest_segment_column_count;
-        pcs->rest_segments_row_count    = scs->rest_segment_row_count;
+        pcs->rest_segments_column_count = is_lr ? scs->rest_segment_column_count : 1;
+        pcs->rest_segments_row_count    = is_lr ? scs->rest_segment_row_count : 1;
         pcs->rest_segments_total_count  = (uint16_t)(pcs->rest_segments_column_count * pcs->rest_segments_row_count);
         pcs->tot_seg_searched_rest      = 0;
         pcs->ppcs->av1_cm->use_boundaries_in_rest_search = scs->use_boundaries_in_rest_search;
@@ -849,14 +913,12 @@ EbErrorType svt_aom_cdef_kernel_iter(void* context) {
         pcs->rest_extend_flag[1]                         = false;
         pcs->rest_extend_flag[2]                         = false;
 
-        uint32_t segment_index;
-        for (segment_index = 0; segment_index < pcs->rest_segments_total_count; ++segment_index) {
-            // Get Empty Cdef Results to Rest
+        for (uint32_t segment_index = 0; segment_index < pcs->rest_segments_total_count; ++segment_index) {
+            EbObjectWrapper* cdef_results_wrapper;
             svt_get_empty_object(context_ptr->cdef_output_fifo_ptr, &cdef_results_wrapper);
-            CdefResults* cdef_results   = (struct CdefResults*)cdef_results_wrapper->object_ptr;
+            CdefResults* cdef_results   = cdef_results_wrapper->object_ptr;
             cdef_results->pcs_wrapper   = dlf_results->pcs_wrapper;
             cdef_results->segment_index = segment_index;
-            // Post Cdef Results
             svt_post_full_object(cdef_results_wrapper);
         }
     }

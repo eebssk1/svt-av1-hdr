@@ -42,6 +42,7 @@ typedef struct RestResults {
     EbDctor          dctor;
     EbObjectWrapper* pcs_wrapper;
     uint16_t         tile_index;
+    bool             cdef_syntax_ready; // CDEF strength count and indices are ready for these rows
 } RestResults;
 
 typedef struct EncDecResultsInitData {

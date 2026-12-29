@@ -1212,7 +1212,6 @@ EbErrorType svt_aom_entropy_tile_info_ctor(EntropyTileInfo* eti, uint32_t buf_si
     EbErrorType return_error = EB_ErrorNone;
     eti->dctor               = entropy_tile_info_dctor;
     EB_NEW(eti->ec, svt_aom_entropy_coder_ctor, buf_size);
-    eti->entropy_coding_tile_done = false;
     return return_error;
 }
 
@@ -3956,15 +3955,14 @@ static void av1_write_delta_q_index(FRAME_CONTEXT* frame_context, int32_t delta_
 
 static void write_cdef(SequenceControlSet* scs, PictureControlSet* pcs, EntropyCodingContext* ctx, AomWriter* w,
                        int32_t skip, int32_t mi_col, int32_t mi_row) {
+    // Source CDEF provides indices with each MD row, while single-strength frames need no tile bits
+    if (ctx->avif_row_coding && !ctx->cdef_syntax_ready) {
+        return;
+    }
     Av1Common*   cm      = pcs->ppcs->av1_cm;
     FrameHeader* frm_hdr = &pcs->ppcs->frm_hdr;
 
     if (frm_hdr->coded_lossless || frm_hdr->allow_intrabc) {
-        // Initialize to indicate no CDEF for safety.
-        frm_hdr->cdef_params.cdef_bits           = 0;
-        frm_hdr->cdef_params.cdef_y_strength[0]  = 0;
-        pcs->ppcs->nb_cdef_strengths             = 1;
-        frm_hdr->cdef_params.cdef_uv_strength[0] = 0;
         return;
     }
 
@@ -5447,7 +5445,7 @@ void svt_aom_write_modes_sb(EntropyCodingContext* ec_ctx, SuperBlock* sb_ptr, Pi
 
         if (bsize >= BLOCK_8X8) {
 #if CONFIG_ENABLE_RESTORATION || !MOBILE_BUILD
-            for (int32_t plane = 0; plane < 3; ++plane) {
+            for (int32_t plane = 0; !ec_ctx->avif_row_coding && plane < 3; ++plane) {
                 int32_t rcol0, rcol1, rrow0, rrow1, tile_tl_idx;
                 if (svt_av1_loop_restoration_corners_in_sb(cm,
                                                            &pcs->scs->seq_header,

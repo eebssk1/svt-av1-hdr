@@ -657,8 +657,9 @@ typedef struct EbSvtAv1EncConfiguration {
     /**
      * @brief Enable use of ALT-REF (temporally filtered) frames.
      * 0 = off
-     * 1 = on
-     * 2 = adaptive
+     * 1 = manual strength on selected frames
+     * 2 = adaptive strength on selected frames
+     * 3 = manual strength on all temporal layers in random access
      * Default is 1. */
     uint8_t enable_tf;
 
@@ -1112,7 +1113,7 @@ typedef struct EbSvtAv1EncConfiguration {
     uint8_t noise_norm_strength;
 
     /* Manually adjust TF strength on keyframes
-     * 0: disable alt-ref TF on keyframes
+     * 0: zero decay, closely matching references can still contribute
      * 1: 10 + (4 - 1) = 13 (4x weaker, HDR default)
      * 2: 10 + (4 - 2) = 12 (2x weaker)
      * 3: 10 + (4 - 3) = 11 (mainline default)
@@ -1242,6 +1243,18 @@ typedef struct EbSvtAv1EncConfiguration {
      */
     uint8_t roi_map_block_size;
 
+    /**
+     * @brief Alternative CDEF search mode
+     * -1: automatic (4 for Tune IQ, 0 otherwise)
+     * 0: standard search
+     * 1: luma primary/secondary up to 4/1, chroma up to 2/0
+     * 2: luma primary up to 4 and chroma primary up to 2, secondary off
+     * 3: luma primary up to 1, luma secondary and chroma off
+     * 4: source-only perceptual CDEF
+     * Default is -1
+     */
+    int8_t alt_cdef;
+
     // clang-format off
     /* Add 128 Byte Padding to Struct to avoid changing the size of the public configuration struct */
     uint8_t padding[128
@@ -1271,6 +1284,7 @@ typedef struct EbSvtAv1EncConfiguration {
         - sizeof(int8_t) // noise_size
         - sizeof(uint8_t) // noise_chroma_from_luma
         - sizeof(int8_t) // enable_qmpsnr
+        - sizeof(int8_t) // alt_cdef
     ];
     // clang-format on
 } EbSvtAv1EncConfiguration;

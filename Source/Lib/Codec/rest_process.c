@@ -15,6 +15,7 @@
 #include "enc_handle.h"
 #include "rest_process.h"
 #include "enc_dec_results.h"
+#include "ec_process.h"
 #include "svt_threads.h"
 #include "pic_demux_results.h"
 #include "reference_object.h"
@@ -206,11 +207,6 @@ static void copy_statistics_to_ref_obj_ect(PictureControlSet* pcs, SequenceContr
     obj->dlf_dist_dev    = pcs->dlf_dist_dev;
     obj->cdef_dist_dev   = pcs->cdef_dist_dev;
 
-    obj->ref_cdef_strengths_num = ppcs->nb_cdef_strengths;
-    for (int i = 0; i < ppcs->nb_cdef_strengths; i++) {
-        obj->ref_cdef_strengths[0][i] = frm_hdr->cdef_params.cdef_y_strength[i];
-        obj->ref_cdef_strengths[1][i] = frm_hdr->cdef_params.cdef_uv_strength[i];
-    }
     uint32_t sb_index;
     for (sb_index = 0; sb_index < pcs->b64_total_count; ++sb_index) {
         obj->sb_intra[sb_index]           = pcs->sb_intra[sb_index];
@@ -479,21 +475,7 @@ EbErrorType svt_aom_rest_kernel_iter(void* context) {
             }
         }
 
-        int tile_cols = ppcs->av1_cm->tiles_info.tile_cols;
-        int tile_rows = ppcs->av1_cm->tiles_info.tile_rows;
-
-        for (int tile_row_idx = 0; tile_row_idx < tile_rows; tile_row_idx++) {
-            for (int tile_col_idx = 0; tile_col_idx < tile_cols; tile_col_idx++) {
-                const int        tile_idx = tile_row_idx * tile_cols + tile_col_idx;
-                EbObjectWrapper* rest_results_wrapper;
-                svt_get_empty_object(context_ptr->rest_output_fifo_ptr, &rest_results_wrapper);
-                RestResults* rest_results = (RestResults*)rest_results_wrapper->object_ptr;
-                rest_results->pcs_wrapper = cdef_results->pcs_wrapper;
-                rest_results->tile_index  = tile_idx;
-                // Post Rest Results
-                svt_post_full_object(rest_results_wrapper);
-            }
-        }
+        svt_aom_post_ec_tiles(context_ptr->rest_output_fifo_ptr, cdef_results->pcs_wrapper, false);
     }
     svt_release_mutex(pcs->rest_search_mutex);
 
